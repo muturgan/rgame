@@ -1,0 +1,25 @@
+[package]
+name = "server"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bevy = { version = "0.20.1", default-features = false, features = [
+  "std",
+  "bevy_log",
+  "bevy_state",
+] }
+# Renderer-free TMX parsing.
+tiled = { version = "0.16", default-features = false }
+lightyear = { version = "0.31.0", default-features = false, features = [
+  "std",
+  "server",
+  "replication",
+  "udp",
+  "raw_connection",
+] }
+shared = { path = "../shared" }
+thiserror = "2"
+
+[lints]
+workspace = true

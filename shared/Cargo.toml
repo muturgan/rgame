@@ -1,0 +1,19 @@
+[package]
+name = "shared"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bevy = { version = "0.20.1", default-features = false, features = ["std"] }
+# Only the (renderer-free) map math types: TilemapSize, TilePos, anchors, ...
+bevy_ecs_tilemap = { version = "0.20", default-features = false }
+lightyear = { version = "0.31.0", default-features = false, features = [
+  "std",
+  "client",
+  "server",
+  "replication",
+] }
+serde = "1"
+
+[lints]
+workspace = true

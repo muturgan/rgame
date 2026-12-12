@@ -10,6 +10,15 @@ dev = ["bevy/file_watcher"]
 [dependencies]
 bevy = { version = "0.20.1" }
 bevy_ecs_tiled = { version = "0.16.1" }
+lightyear = { version = "0.31.0", default-features = false, features = [
+  "std",
+  "client",
+  "replication",
+  "udp",
+  "raw_connection",
+] }
+shared = { path = "../shared" }
+thiserror = "2"
 
 [lints]
 workspace = true
