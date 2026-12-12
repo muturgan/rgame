@@ -1,0 +1,16 @@
+[workspace]
+members = ["client"]
+resolver = "3"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+[profile.release]
+strip = true
+opt-level = 3
+lto = true
+codegen-units = 1
+
+[workspace.lints.clippy]
+too_many_arguments = "allow"
+missing_const_for_fn = "deny"
+unnecessary_wraps = "deny"
+unused_async = "deny"
