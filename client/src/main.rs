@@ -14,11 +14,12 @@ use std::{
     time::Duration,
 };
 
+#[cfg(feature = "dev")]
+use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 use bevy::{
     asset::AssetPlugin,
     camera::ScalingMode,
     prelude::*,
-    render::view::screenshot::{Screenshot, save_to_disk},
     sprite::Anchor,
     text::FontSize,
     window::{WindowCloseRequested, WindowResolution},
@@ -41,6 +42,7 @@ const GOODBYE_FLUSH_SECS: f64 = 0.25;
 /// packets reach the server before the process exits.
 const DISCONNECT_FLUSH_SECS: f64 = 0.2;
 const CAMERA_VIEW_HEIGHT: f32 = 160.0;
+#[cfg(feature = "dev")]
 const SCREENSHOT_PATH: &str = "screenshot.png";
 
 /// Local smoothing state for one replicated player's visual sprite.
@@ -240,6 +242,7 @@ fn main() -> Result<(), ClientError> {
             .chain(),
     );
 
+    #[cfg(feature = "dev")]
     if std::env::var_os("BEVY_SHOT").is_some() {
         app.add_systems(Update, auto_screenshot);
     }
@@ -614,6 +617,7 @@ fn follow_camera(
     camera.translation.y = camera.translation.y.lerp(focus.y, smoothing);
 }
 
+#[cfg(feature = "dev")]
 fn auto_screenshot(mut commands: Commands, time: Res<Time>, mut taken: Local<bool>) {
     if *taken || time.elapsed_secs() < 3.0 {
         return;
