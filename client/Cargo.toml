@@ -3,9 +3,13 @@ name = "client"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+# Hot-reload ассетов (цикл разработки): cargo run -p client --features dev
+dev = ["bevy/file_watcher"]
+
 [dependencies]
-bevy = { version = "0.20.1", features = ["file_watcher"] }
-bevy_ecs_tiled = "0.16.1"
+bevy = { version = "0.20.1" }
+bevy_ecs_tiled = { version = "0.16.1" }
 
 [lints]
 workspace = true
