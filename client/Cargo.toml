@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 bevy = { version = "0.20.1", features = ["file_watcher"] }
-bevy_ecs_tiled = "0.16.0"
+bevy_ecs_tiled = "0.16.1"
 
 [lints]
 workspace = true
