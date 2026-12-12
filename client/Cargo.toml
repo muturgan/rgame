@@ -24,6 +24,7 @@ lightyear = { version = "0.31.0", default-features = false, features = [
 ] }
 shared = { path = "../shared" }
 thiserror = "2"
+signal-hook = "0.3"
 
 [lints]
 workspace = true

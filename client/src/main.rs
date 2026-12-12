@@ -7,6 +7,10 @@ use std::path::PathBuf;
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -17,17 +21,25 @@ use bevy::{
     render::view::screenshot::{Screenshot, save_to_disk},
     sprite::Anchor,
     text::FontSize,
-    window::WindowResolution,
+    window::{WindowCloseRequested, WindowResolution},
 };
 use bevy_ecs_tiled::prelude::*;
 use lightyear::prelude::{client::*, *};
 use shared::{
-    InputState, MainChannel, PLAYER_SPRITE_Z, PlayerFlip, PlayerMoving, PlayerPosition, PlayerSlot,
-    SERVER_ADDR, SharedPlugin, TICK_HZ, Welcome,
+    Goodbye, Heartbeat, InputState, MainChannel, PLAYER_SPRITE_Z, PlayerFlip, PlayerLeft,
+    PlayerMoving, PlayerPosition, PlayerSlot, SERVER_ADDR, SharedPlugin, TICK_HZ, Welcome,
 };
 use thiserror::Error;
 
 const PLAYER_TEXTURE: &str = "isometrictilemap/IsoCharacter.png";
+/// Max seconds to wait for the disconnect handshake before force-exiting.
+const EXIT_GRACE_SECS: f64 = 1.0;
+/// Seconds between sending `Goodbye` and triggering the local `Disconnect`,
+/// so the goodbye message actually reaches the server first.
+const GOODBYE_FLUSH_SECS: f64 = 0.25;
+/// Seconds to keep the socket open after a local disconnect, so any remaining
+/// packets reach the server before the process exits.
+const DISCONNECT_FLUSH_SECS: f64 = 0.2;
 const CAMERA_VIEW_HEIGHT: f32 = 160.0;
 const SCREENSHOT_PATH: &str = "screenshot.png";
 
@@ -52,7 +64,14 @@ struct Visuals(HashMap<Entity, Entity>);
 enum ClientError {
     #[error("failed to locate the workspace assets directory")]
     AssetsNotFound(#[from] std::io::Error),
+    #[error("failed to install signal handlers: {0}")]
+    SignalHandler(String),
 }
+
+/// Set by SIGINT/SIGTERM handlers so Ctrl+C and `kill` disconnect gracefully
+/// instead of dropping the socket and leaving a zombie player for 5 seconds.
+#[derive(Resource, Clone)]
+struct ShutdownSignal(Arc<AtomicBool>);
 
 /// Embedded asset source used with `--features embedded`.
 ///
@@ -152,7 +171,13 @@ mod embedded {
 #[cfg_attr(feature = "embedded", allow(clippy::unnecessary_wraps))]
 fn main() -> Result<(), ClientError> {
     info!("client: starting (server is {SERVER_ADDR})");
+    let shutdown = Arc::new(AtomicBool::new(false));
+    for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+        signal_hook::flag::register(signal, Arc::clone(&shutdown))
+            .map_err(|e| ClientError::SignalHandler(e.to_string()))?;
+    }
     let mut app = App::new();
+    app.insert_resource(ShutdownSignal(Arc::clone(&shutdown)));
 
     // `--features embedded`: assets are baked into the binary at compile time
     // and the default asset source is replaced entirely. Otherwise read them
@@ -206,12 +231,14 @@ fn main() -> Result<(), ClientError> {
             read_welcome,
             log_connection,
             send_input,
+            send_heartbeat,
+            receive_player_left,
             update_player_visuals,
             follow_camera,
+            graceful_exit,
         )
             .chain(),
-    )
-    .add_systems(Update, close_on_esc);
+    );
 
     if std::env::var_os("BEVY_SHOT").is_some() {
         app.add_systems(Update, auto_screenshot);
@@ -345,6 +372,70 @@ fn send_input(
     }
 }
 
+/// Tell the server we are alive, so it drops our player if this process dies.
+fn send_heartbeat(
+    time: Res<Time>,
+    mut sender: Single<&mut MessageSender<Heartbeat>, With<Client>>,
+    mut next_send: Local<f64>,
+) {
+    if time.elapsed_secs_f64() >= *next_send {
+        *next_send = time.elapsed_secs_f64() + 1.0;
+        sender.send::<MainChannel>(Heartbeat);
+    }
+}
+
+/// Graceful shutdown: disconnect from the server first (Esc or window close),
+/// wait until the handshake completes (server acknowledged, link is
+/// `Disconnected`) so the player is removed immediately, then exit. A hard
+/// deadline guards against a dead network.
+fn graceful_exit(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut close_requested: MessageReader<WindowCloseRequested>,
+    signal: Res<ShutdownSignal>,
+    client: Single<Entity, With<Client>>,
+    sender: Single<&mut MessageSender<Goodbye>, With<Client>>,
+    disconnected: Query<(), (With<Client>, With<Disconnected>)>,
+    time: Res<Time>,
+    mut commands: Commands,
+    mut goodbye_sent_at: Local<Option<f64>>,
+    mut disconnected_at: Local<Option<f64>>,
+    mut disconnect_triggered: Local<bool>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let now = time.elapsed_secs_f64();
+
+    // Phase 1: send `Goodbye` (raw links send no disconnect packet on their
+    // own, and `Disconnect` closes the socket instantly, so the message must
+    // get a head start).
+    if goodbye_sent_at.is_none()
+        && (keys.just_pressed(KeyCode::Escape)
+            || close_requested.read().next().is_some()
+            || signal.0.load(Ordering::Relaxed))
+    {
+        sender.into_inner().send::<MainChannel>(Goodbye);
+        *goodbye_sent_at = Some(now);
+        info!("client: goodbye sent, disconnecting soon");
+    }
+
+    // Phase 2: once the goodbye had time to flush, tear the link down.
+    if goodbye_sent_at.is_some_and(|at| now >= at + GOODBYE_FLUSH_SECS) && !*disconnect_triggered {
+        commands.trigger(Disconnect { entity: *client });
+        *disconnect_triggered = true;
+    }
+
+    // Phase 3: remember when the local link turned `Disconnected`.
+    if disconnected_at.is_none() && *disconnect_triggered && disconnected.contains(*client) {
+        *disconnected_at = Some(now);
+    }
+
+    // Phase 4: keep the socket open briefly after the local disconnect so any
+    // remaining packets reach the server, then exit.
+    let flushed = disconnected_at.is_some_and(|at| now >= at + DISCONNECT_FLUSH_SECS);
+    if goodbye_sent_at.is_some_and(|at| now >= at + EXIT_GRACE_SECS) || flushed {
+        exit.write(AppExit::Success);
+    }
+}
+
 /// For every replicated player entity, spawn a local root visual sprite.
 fn spawn_player_visual(
     trigger: On<Add<PlayerPosition>>,
@@ -387,6 +478,33 @@ fn spawn_player_visual(
         "client: spawned visual {visual} for replicated player {} at {}",
         trigger.entity, **position
     );
+}
+
+/// Remove a player's visual as soon as the server announces their departure.
+fn receive_player_left(
+    mut left: Single<&mut MessageReceiver<PlayerLeft>, With<Client>>,
+    slots: Query<&PlayerSlot>,
+    mut visuals: ResMut<Visuals>,
+    mut commands: Commands,
+) {
+    for message in left.receive() {
+        let slot = message.0;
+        let mut removed = None;
+        for (&player, &visual) in visuals.0.iter() {
+            if slots
+                .get(player)
+                .is_ok_and(|player_slot| **player_slot == slot)
+            {
+                removed = Some((player, visual));
+                break;
+            }
+        }
+        if let Some((player, visual)) = removed {
+            visuals.0.remove(&player);
+            commands.entity(visual).despawn();
+            info!("client: removed visual {visual} for departed slot {slot}");
+        }
+    }
 }
 
 /// Remove the visual sprite when its player is gone.
@@ -494,12 +612,6 @@ fn follow_camera(
 
     camera.translation.x = camera.translation.x.lerp(focus.x, smoothing);
     camera.translation.y = camera.translation.y.lerp(focus.y, smoothing);
-}
-
-fn close_on_esc(keys: Res<ButtonInput<KeyCode>>, mut exit: MessageWriter<AppExit>) {
-    if keys.just_pressed(KeyCode::Escape) {
-        exit.write(AppExit::Success);
-    }
 }
 
 fn auto_screenshot(mut commands: Commands, time: Res<Time>, mut taken: Local<bool>) {

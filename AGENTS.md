@@ -12,7 +12,8 @@
 - **lightyear 0.31.0** (совместим с Bevy 0.20.1, зафиксирован), транспорт —
   plain UDP (`features: udp`), без netcode-авторизации.
 - Workspace-крейты: `client` (рендер + ввод), `server` (авторитетная логика),
-  `shared` (протокол: `InputState`/`Welcome` сообщения, канал `MainChannel`,
+  `shared` (протокол и карта-логика: сообщения `InputState`, `Welcome`,
+  `Heartbeat`, `Goodbye`, `PlayerLeft`; канал `MainChannel` — reliable ordered;
   реплицируемые компоненты `PlayerPosition/PlayerFlip/PlayerMoving/PlayerSlot`).
 - Сервер headless: MinimalPlugins + StatesPlugin + LogPlugin; карту парсит
   крейтом `tiled` (без bevy-ассетов и рендера) и сам строит `IsoMap`.
@@ -25,7 +26,19 @@
   (`Visuals`: HashMap сервер-сущность -> визуал); позиция лерпится
   (`update_player_visuals`), камера следует за своим слотом.
 - Слоты назначаются с 0 и только растут (`NextSlot`) — переподключение даёт
-  новый слот. Отключение: деспавн игрока по `Add<Disconnected>`.
+  новый слот. Отключение: деспавн игрока по `Add<Disconnected>` + broadcast
+  `PlayerLeft(slot)` всем клиентам (мгновенное удаление спрайта у остальных).
+- Жизненный цикл соединения:
+  - Клиент шлёт `Heartbeat` раз в 1 с; сервер кикает link без пульса >5 с
+    (`check_heartbeat_timeouts`) — покрывает `kill -9` и обрыв сети.
+  - Штатный выход (Esc, крестик окна, SIGINT/SIGTERM через `signal-hook` —
+    ресурс `ShutdownSignal`): клиент посылает `Goodbye`, сервер разрывает link
+    мгновенно. ВАЖНО: `Disconnect` у `RawClient` закрывает UDP-сокет сразу и
+    в сеть НИЧЕГО не отправляет, поэтому `Goodbye` отправляется ДО
+    `Disconnect` (фазы в `graceful_exit`, константы `GOODBYE_FLUSH_SECS` /
+    `DISCONNECT_FLUSH_SECS` / `EXIT_GRACE_SECS`). Не объединять эти шаги.
+  - Клиент также ждёт подтверждения (`Disconnected` на своей сущности) перед
+    завершением процесса.
 - Порт клиента: 0 (ОС даёт свободный), поэтому несколько клиентов на машине
   работают одновременно.
 
@@ -43,9 +56,10 @@
 ## Запуск
 
 ```bash
-cargo run -p client               # из корня workspace, без hot-reload
+cargo run -p client               # клиент, ассеты с диска
 cargo run -p client --features dev # режим разработки, hot-reload ассетов
 cargo run -p server               # авторитетный headless-сервер (lightyear, UDP :5000)
+cargo build -p client --release --features embedded  # дистрибутивный бинарник (ассеты внутри)
 cargo check
 cargo clippy
 cargo fmt          # см. раздел «Форматирование»
@@ -58,11 +72,14 @@ cargo fmt          # см. раздел «Форматирование»
   разработки; релиз собирать без неё:
   `cargo build -p client --release` (фича не включится сама).
   Если правишь `test.tmx` — запускать с `--features dev`.
+- `embedded` (не входит в `default`) — ассеты вшиваются в бинарник клиента
+  (см. раздел «Ассеты и встраивание»). Не сочетать с `dev`.
 
-Запускать бинарники напрямую (`./target/debug/client`) можно только с
-`BEVY_ASSET_ROOT=<workspace>/assets`, иначе Bevy ищет `assets/` рядом с
-исполняемым файлом. Через `cargo run` работает без этого: оба крейта
-захардкодили корень ассетов через `CARGO_MANIFEST_DIR`.
+Запускать бинарники напрямую (`./target/debug/client`) без фичи `embedded`
+можно только с `BEVY_ASSET_ROOT=<workspace>/assets`, иначе Bevy ищет
+`assets/` рядом с исполняемым файлом. Через `cargo run` работает без этого:
+оба крейта захардкодили корень ассетов через `CARGO_MANIFEST_DIR`.
+С `--features embedded` бинарник полностью автономен.
 
 ### Проверка рендера без наблюдения за окном
 
@@ -108,16 +125,22 @@ Zip-архивы паков вынесены в `/tmp/opencode/iso/archives/` и
 ## Архитектура `client/src/main.rs`
 
 - `setup` — `ClearColor`, UI-подсказка, ортокамера, спавн `TiledMap` с якорем и
-  `TilemapRenderSettings`.
-- `on_map_created` — глобальный observer на `MapCreated`: строит ресурс `IsoMap`
-  (размер, сетка, тип, `walkable`), обновляет его и при hot-reload, спавнит игрока
-  только если его ещё нет.
-- `build_walkable_grid` — разбирает слой `ground` из `TiledMapAsset`.
-- `update_player` — ввод, движение с раздельной проверкой осей (скольжение вдоль
-  воды), анимация ходьбы, `flip_x`.
-- `follow_camera` — плавное следование камеры.
+  `TilemapRenderSettings { render_chunk_size: (64,1), y_sort: true }`
+  (обязательны: без них изометрическая отрисовка ломается).
+- `connect` — Startup: спавн сущности `Client` (порт 0) и `Connect`.
+- `read_welcome` — `Welcome(slot)` -> `LocalSlot` (чьим персонажем управляем).
+- `send_input` — клавиатура (WASD/стрелки/нампад с диагоналями) -> `InputState`,
+  отправка только при изменении.
+- `send_heartbeat` — `Heartbeat` раз в 1 с.
+- `receive_player_left` — `PlayerLeft(slot)` -> немедленный деспавн визуала.
+- `spawn_player_visual` / `despawn_player_visual` — observers на
+  `Add`/`Remove<PlayerPosition>`: корневой спрайт на каждого реплицированного
+  игрока (`Visuals`: HashMap сервер-сущность -> визуал-сущность).
+- `update_player_visuals` — лерп позиции к серверной, `flip`, анимация ходьбы.
+- `follow_camera` — плавное следование за персонажем своего слота.
+- `graceful_exit` — фазы выхода: `Goodbye` -> `Disconnect` -> ожидание
+  -> `AppExit` (см. раздел «Сеть»); реагирует на Esc, крестик окна, SIGINT/SIGTERM.
 - `auto_screenshot` — dev-хелпер, включается переменной `BEVY_SHOT`.
-- Системы используют `Single<...>`: до спавна игрока они просто не выполняются.
 
 ## Координаты и известные грабли
 
@@ -164,6 +187,23 @@ Zip-архивы паков вынесены в `/tmp/opencode/iso/archives/` и
   «залипания» последнего ввода — при переходе на реальную сеть добавить
   периодическую отправку или `lightyear_inputs`).
 - Нет обработки переподключений/рейдждов, слоты не переиспользуются.
+
+## Ассеты и встраивание (фича `embedded`)
+
+- Ассеты лежат в корневом `assets/` (общие для client/server); оба крейта
+  резолвят путь от `CARGO_MANIFEST_DIR` через `join` + `canonicalize`.
+- `cargo run -p client` читает ассеты с диска (нужен hot-reload в dev).
+- `cargo build -p client --release --features embedded` вшивает ассеты в
+  бинарник (`bevy_embedded_assets 0.17`, build.rs находит `assets/` рядом с
+  `target/`) и подменяет дефолтный источник. Дистрибутив = один бинарник.
+- НЕ сочетать `--features embedded` с `--features dev`: встроенные ассеты не
+  перезагружаются с диска.
+- Пути внутри ассетов НЕ должны выходить за корень через `..` — во
+  встроенном реестре ключи хранятся относительно корня. (Сейчас это
+  работает: встроенный режим использует обёртку, сворачивающую `..` при
+  lookup — см. `client/src/main.rs`.)
+- `cargo run -p server` не требует ассетов Bevy: карту парсит крейт `tiled`
+  напрямую, путь — `join` + `canonicalize` от `CARGO_MANIFEST_DIR`.
 
 - Карта 16×16 — маленькая; расширять в Tiled.
 - Нет коллизий декораций, нет Y-сортировки игрока с объектами.

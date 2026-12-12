@@ -67,6 +67,20 @@ impl InputState {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct Welcome(pub u32);
 
+/// Client -> server liveness signal, sent periodically. The server drops
+/// players whose connection stops sending these.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Default)]
+pub struct Heartbeat;
+
+/// Client -> server: "I am leaving now". Raw links send no disconnect packet,
+/// so this explicit message is what makes the server drop the player instantly.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Default)]
+pub struct Goodbye;
+
+/// Server -> all clients: the player with this slot has left the game.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct PlayerLeft(pub u32);
+
 // --- Replicated player state (owned by the server) ---
 
 #[derive(
@@ -99,6 +113,12 @@ impl Plugin for SharedPlugin {
         app.register_message::<InputState>()
             .add_direction(NetworkDirection::Bidirectional);
         app.register_message::<Welcome>()
+            .add_direction(NetworkDirection::Bidirectional);
+        app.register_message::<Heartbeat>()
+            .add_direction(NetworkDirection::Bidirectional);
+        app.register_message::<Goodbye>()
+            .add_direction(NetworkDirection::Bidirectional);
+        app.register_message::<PlayerLeft>()
             .add_direction(NetworkDirection::Bidirectional);
 
         app.add_channel::<MainChannel>(ChannelSettings {
