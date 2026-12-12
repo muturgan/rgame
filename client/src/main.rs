@@ -86,7 +86,7 @@ fn setup(mut commands: Commands, asset_server: Res<AssetServer>) {
     commands.insert_resource(ClearColor(Color::srgb_u8(24, 27, 38)));
 
     commands.spawn((
-        Text::new("WASD / arrows - walk\nEsc - quit"),
+        Text::new("WASD / arrows / numpad (incl. diagonals) - walk\nEsc - quit"),
         TextFont {
             font_size: FontSize::Px(18.0),
             ..default()
@@ -222,16 +222,40 @@ fn update_player(
     let (mut transform, mut sprite, mut animation) = player.into_inner();
 
     let mut direction = Vec2::ZERO;
-    if keys.any_pressed([KeyCode::KeyW, KeyCode::ArrowUp]) {
+    if keys.any_pressed([
+        KeyCode::KeyW,
+        KeyCode::ArrowUp,
+        KeyCode::Numpad8,
+        KeyCode::Numpad7,
+        KeyCode::Numpad9,
+    ]) {
         direction.y += 1.0;
     }
-    if keys.any_pressed([KeyCode::KeyS, KeyCode::ArrowDown]) {
+    if keys.any_pressed([
+        KeyCode::KeyS,
+        KeyCode::ArrowDown,
+        KeyCode::Numpad2,
+        KeyCode::Numpad1,
+        KeyCode::Numpad3,
+    ]) {
         direction.y -= 1.0;
     }
-    if keys.any_pressed([KeyCode::KeyA, KeyCode::ArrowLeft]) {
+    if keys.any_pressed([
+        KeyCode::KeyA,
+        KeyCode::ArrowLeft,
+        KeyCode::Numpad4,
+        KeyCode::Numpad7,
+        KeyCode::Numpad1,
+    ]) {
         direction.x -= 1.0;
     }
-    if keys.any_pressed([KeyCode::KeyD, KeyCode::ArrowRight]) {
+    if keys.any_pressed([
+        KeyCode::KeyD,
+        KeyCode::ArrowRight,
+        KeyCode::Numpad6,
+        KeyCode::Numpad9,
+        KeyCode::Numpad3,
+    ]) {
         direction.x += 1.0;
     }
 
