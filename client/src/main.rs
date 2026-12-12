@@ -1,10 +1,12 @@
 //! Client: renders the Tiled map and replicated players, sends local input to
 //! the authoritative server. All movement happens server-side.
 
+#[cfg(feature = "embedded")]
+#[cfg(not(feature = "embedded"))]
+use std::path::PathBuf;
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    path::PathBuf,
     time::Duration,
 };
 
@@ -44,28 +46,140 @@ struct LocalSlot(Option<u32>);
 #[derive(Resource, Default)]
 struct Visuals(HashMap<Entity, Entity>);
 
-/// Everything that can go wrong before the app even starts.
+/// Only used in the non-embedded build (embedded mode has no fallible setup).
+#[cfg_attr(feature = "embedded", allow(dead_code))]
 #[derive(Debug, Error)]
 enum ClientError {
     #[error("failed to locate the workspace assets directory")]
     AssetsNotFound(#[from] std::io::Error),
 }
 
+/// Embedded asset source used with `--features embedded`.
+///
+/// Wraps [`bevy_embedded_assets`]' reader and normalizes `..` segments in
+/// asset paths: map assets reference tilesets via relative paths like
+/// `maps/../tiled-resources/...`, while the embedded registry stores keys
+/// relative to the assets root. Directory listing is not supported (the game
+/// loads assets by exact path only).
+#[cfg(feature = "embedded")]
+mod embedded {
+    use std::{
+        borrow::Cow,
+        path::{Component, Path, PathBuf},
+    };
+
+    use bevy::{
+        asset::io::{
+            AssetReader, AssetReaderError, AssetSourceBuilder, AssetSourceId, ErasedAssetReader,
+            PathStream, Reader, SliceReader,
+        },
+        prelude::*,
+    };
+    use bevy_embedded_assets::EmbeddedAssetReader;
+
+    pub struct NormalizingReader {
+        inner: EmbeddedAssetReader,
+    }
+
+    impl NormalizingReader {
+        pub fn boxed() -> Box<dyn ErasedAssetReader> {
+            Box::new(Self {
+                inner: EmbeddedAssetReader::preloaded(),
+            })
+        }
+
+        fn normalize<'a>(&self, path: &'a Path) -> Cow<'a, Path> {
+            if !path.components().any(|c| c == Component::ParentDir) {
+                return Cow::Borrowed(path);
+            }
+            let mut out = PathBuf::new();
+            for component in path.components() {
+                match component {
+                    Component::ParentDir => {
+                        out.pop();
+                    }
+                    other => out.push(other.as_os_str()),
+                }
+            }
+            Cow::Owned(out)
+        }
+    }
+
+    impl AssetReader for NormalizingReader {
+        async fn read<'a>(&'a self, path: &'a Path) -> Result<impl Reader + 'a, AssetReaderError> {
+            let bytes = self.inner.load_path_sync(&self.normalize(path))?;
+            // `DataReader` wraps `&'static [u8]`, so `SliceReader` needs no copy
+            // and no lifetime tied to the normalized path.
+            Ok(SliceReader::new(bytes.0))
+        }
+
+        /// No `.meta` files exist in our assets; the server treats `NotFound`
+        /// as "default meta", matching the stock embedded reader's behavior.
+        async fn read_meta<'a>(
+            &'a self,
+            path: &'a Path,
+        ) -> Result<SliceReader<'static>, AssetReaderError> {
+            Err(AssetReaderError::NotFound(path.to_path_buf()))
+        }
+
+        /// Not supported: the game never loads whole directories.
+        async fn read_directory<'a>(
+            &'a self,
+            path: &'a Path,
+        ) -> Result<Box<PathStream>, AssetReaderError> {
+            Err(AssetReaderError::NotFound(path.to_path_buf()))
+        }
+
+        /// Not supported: see `read_directory`.
+        async fn is_directory<'a>(&'a self, path: &'a Path) -> Result<bool, AssetReaderError> {
+            Ok(self.inner.load_path_sync(path).is_ok())
+        }
+    }
+
+    /// Register the embedded reader as the default asset source.
+    /// Must be called before `AssetPlugin` is added.
+    pub fn register(app: &mut App) {
+        app.register_asset_source(
+            AssetSourceId::Default,
+            AssetSourceBuilder::new(NormalizingReader::boxed)
+                .with_processed_reader(NormalizingReader::boxed),
+        );
+    }
+}
+
+/// In embedded mode `main` has no fallible operations left, so the `Result`
+/// return (kept for the non-embedded build) is intentionally allowed here.
+#[cfg_attr(feature = "embedded", allow(clippy::unnecessary_wraps))]
 fn main() -> Result<(), ClientError> {
     info!("client: starting (server is {SERVER_ADDR})");
-    // Assets live at the workspace root, next to the client crate.
-    let assets_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("assets")
-        .canonicalize()?;
     let mut app = App::new();
+
+    // `--features embedded`: assets are baked into the binary at compile time
+    // and the default asset source is replaced entirely. Otherwise read them
+    // from the workspace `assets/` folder (needed for hot-reload in dev).
+    #[cfg(feature = "embedded")]
+    embedded::register(&mut app);
+
+    let asset_plugin = {
+        #[cfg(not(feature = "embedded"))]
+        {
+            // Assets live at the workspace root, next to the client crate.
+            let assets_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("assets")
+                .canonicalize()?;
+            AssetPlugin {
+                file_path: assets_path.to_string_lossy().into_owned(),
+                ..default()
+            }
+        }
+        #[cfg(feature = "embedded")]
+        AssetPlugin::default()
+    };
 
     app.add_plugins(
         DefaultPlugins
-            .set(AssetPlugin {
-                file_path: assets_path.to_string_lossy().into_owned(),
-                ..default()
-            })
+            .set(asset_plugin)
             .set(ImagePlugin::default_nearest())
             .set(WindowPlugin {
                 primary_window: Some(Window {

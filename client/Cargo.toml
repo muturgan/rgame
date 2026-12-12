@@ -6,10 +6,15 @@ edition = "2024"
 [features]
 # Hot-reload ассетов (цикл разработки): cargo run -p client --features dev
 dev = ["bevy/file_watcher"]
+# Встроить ассеты в бинарник (релиз для распространения):
+# cargo build -p client --release --features embedded
+# Не сочетать с dev: встроенные ассеты не перезагружаются с диска.
+embedded = ["dep:bevy_embedded_assets"]
 
 [dependencies]
 bevy = { version = "0.20.1" }
 bevy_ecs_tiled = { version = "0.16.1" }
+bevy_embedded_assets = { version = "0.17.0", optional = true }
 lightyear = { version = "0.31.0", default-features = false, features = [
   "std",
   "client",

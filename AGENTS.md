@@ -200,9 +200,9 @@ Zip-архивы паков вынесены в `/tmp/opencode/iso/archives/` и
 
 ### Обязательный чек-лист перед рапортом о готовности
 
-1. Если редактировал `server` — запусти `cargo clippy -p server`, исправь все
+1. Если редактировал `shared` — запусти `cargo clippy -p shared`, исправь все
    замечания.
-2. Если редактировал `shared` — запусти `cargo clippy -p shared`, исправь все
+2. Если редактировал `server` — запусти `cargo clippy -p server`, исправь все
    замечания.
 3. Если редактировал `client` — запусти `cargo clippy -p client`, исправь все
    замечания.
