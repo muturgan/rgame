@@ -39,9 +39,9 @@ struct ServerPlayer {
 #[derive(Resource, Default)]
 struct LinkPlayers(HashMap<Entity, Entity>);
 
-/// Next free player slot.
+/// Slots currently taken by connected players.
 #[derive(Resource, Default)]
-struct NextSlot(u32);
+struct UsedSlots(std::collections::HashSet<u32>);
 
 /// World position where new players spawn.
 #[derive(Resource)]
@@ -81,7 +81,7 @@ fn main() -> Result<(), ServerError> {
         })
         .add_plugins(SharedPlugin)
         .init_resource::<LinkPlayers>()
-        .init_resource::<NextSlot>()
+        .init_resource::<UsedSlots>()
         .init_resource::<Heartbeats>()
         .init_resource::<PendingLeft>()
         .insert_resource(iso_map)
@@ -134,17 +134,25 @@ fn load_map_data() -> Result<(IsoMap, Vec2), ServerError> {
 
     let mut walkable = vec![false; (size.x * size.y) as usize];
     for layer in map.layers() {
-        if layer.name != "ground" {
-            continue;
-        }
         let Some(tiled::TileLayer::Finite(tiles)) = layer.as_tile_layer() else {
             continue;
         };
         for y in 0..size.y as i32 {
             for x in 0..size.x as i32 {
-                // In this map, tile ids >= 88 are water tiles.
-                let is_walkable = tiles.get_tile(x, y).is_some_and(|tile| tile.id() < 88);
-                walkable[(y * size.x as i32 + x) as usize] = is_walkable;
+                let id = tiles.get_tile(x, y).map(|tile| tile.id());
+                let cell = &mut walkable[(y * size.x as i32 + x) as usize];
+                match layer.name.as_str() {
+                    // In this map: ground ids >= 88 are water, ids 55..=65 are
+                    // rocks; both are impassable.
+                    "ground" => {
+                        *cell = id.is_some_and(|id| !(55..=65).contains(&id) && id < 88);
+                    }
+                    // Decorations: only rock tiles block movement.
+                    "objects" if id.is_some_and(|id| (55..=65).contains(&id)) => {
+                        *cell = false;
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -167,7 +175,7 @@ fn handle_connect(
     trigger: On<Add<Connected>>,
     mut commands: Commands,
     spawn_pos: Option<Res<SpawnPos>>,
-    mut next_slot: ResMut<NextSlot>,
+    mut used_slots: ResMut<UsedSlots>,
     mut links: ResMut<LinkPlayers>,
     mut heartbeats: ResMut<Heartbeats>,
     time: Res<Time>,
@@ -175,8 +183,11 @@ fn handle_connect(
     let link = trigger.entity;
     commands.entity(link).insert(ReplicationSender);
 
-    let slot = next_slot.0;
-    next_slot.0 += 1;
+    // Smallest unused slot, so reconnects reuse freed numbers.
+    let slot = (0..)
+        .find(|slot| !used_slots.0.contains(slot))
+        .expect("slot overflow");
+    used_slots.0.insert(slot);
 
     let position = spawn_pos.map(|spawn| spawn.0).unwrap_or_default();
     let player = commands
@@ -200,6 +211,7 @@ fn handle_disconnect(
     mut links: ResMut<LinkPlayers>,
     mut heartbeats: ResMut<Heartbeats>,
     mut pending_left: ResMut<PendingLeft>,
+    mut used_slots: ResMut<UsedSlots>,
     players: Query<&PlayerSlot>,
     mut commands: Commands,
 ) {
@@ -207,9 +219,10 @@ fn handle_disconnect(
     if let Some(player) = links.0.remove(&trigger.entity) {
         if let Ok(&PlayerSlot(slot)) = players.get(player) {
             pending_left.0.push(slot);
+            used_slots.0.remove(&slot);
         }
         commands.entity(player).despawn();
-        info!("server: Client disconnected: player {player} despawned");
+        info!("server: Client disconnected: player {player} despawned, slot freed");
     }
 }
 
